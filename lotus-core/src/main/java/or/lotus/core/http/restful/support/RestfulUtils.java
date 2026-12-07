@@ -18,6 +18,7 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Time;
 import java.util.Date;
 import java.util.List;
@@ -167,13 +168,17 @@ public class RestfulUtils {
 
         //String type = URLConnection.guessContentTypeFromName(fileUrl.getPath());
         String type = null;
+        Path path = fileUrl.toPath();
         try {
-            type = Files.probeContentType(fileUrl.toPath());
+            type = Files.probeContentType(path);
         } catch (IOException e) {
         }
         if(type == null) {
-            if(fileUrl.toPath().endsWith(".js")) {
+            if(path.endsWith(".js")) {
                 return "text/javascript; charset=" + charset;
+            }
+            if(path.endsWith(".css")) {
+                return "text/css; charset=" + charset;
             }
             return "text/html; charset=" + charset;
         }
