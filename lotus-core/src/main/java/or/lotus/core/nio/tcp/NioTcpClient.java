@@ -3,7 +3,6 @@ package or.lotus.core.nio.tcp;
 import or.lotus.core.common.Utils;
 import or.lotus.core.nio.IoEventRunnable;
 import or.lotus.core.nio.NioContext;
-import or.lotus.core.nio.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,24 +47,22 @@ public class NioTcpClient extends NioContext {
 
     @Override
     public synchronized void stop() {
-        if (!isRunning) {
-            return;
+        boolean wasRunning = isRunning;
+        if(wasRunning) {
+            super.stop();
         }
-        super.stop();
-        synchronized (sessions) {
-            int size = sessions.size();
-            for(int i = 0; i < size; i++) {
-                int key = sessions.keyAt(i);
-                Session session = sessions.get(key);
-                if(session != null) {
-                    session.closeNow();
+        // 关闭所有 session (包括还没完成注册的连接), 避免 channel/FD 泄漏
+        closeAllSessions();
+        if(ioProcesses != null) {
+            for (NioTcpIoProcess ioProcess : ioProcesses) {
+                if(ioProcess != null) {
+                    ioProcess.close();
                 }
             }
-            sessions.clear();
+            ioProcesses = null;
         }
-
-        for (int i = 0; i < ioThreadTotal; i++) {
-            ioProcesses[i].close();
+        if(wasRunning) {
+            shutdownExecutor();
         }
     }
 

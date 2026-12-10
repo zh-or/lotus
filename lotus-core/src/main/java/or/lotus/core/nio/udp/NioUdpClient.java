@@ -95,16 +95,23 @@ public class NioUdpClient extends NioContext {
     }
 
     @Override
-    public void stop() {
+    public synchronized void stop() {
 
-        if (!isRunning) {
-            return;
+        boolean wasRunning = isRunning;
+        if(wasRunning) {
+            super.stop();
         }
-        super.stop();
-        for (int i = 0; i < ioThreadTotal; i++) {
-            Utils.closeable(ioProcess[i]);
+        // 关闭所有 session, 释放 DatagramChannel 并派发 onClose
+        closeAllSessions();
+        if(ioProcess != null) {
+            for(NioUdpIoProcess ip : ioProcess) {
+                Utils.closeable(ip);
+            }
+            ioProcess = null;
         }
-        sessions.clear();
+        if(wasRunning) {
+            shutdownExecutor();
+        }
     }
 
 }

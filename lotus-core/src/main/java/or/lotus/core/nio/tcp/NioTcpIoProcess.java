@@ -59,50 +59,60 @@ public class NioTcpIoProcess extends IoProcess {
         //2. 处理事件
         try {
             if(selector.select(context.getSelectTimeout()) == 0) {
-                selectorZeroEvent ++;
-                if(selectorZeroEventBeginDate == 0) {
-                    selectorZeroEventBeginDate = System.currentTimeMillis();
-                }
-
-                if(selectorZeroEvent > context.getSelectorZeroEvent()) {
-                    if((System.currentTimeMillis() - selectorZeroEventBeginDate) < context.getSelectTimeout()) {
-                        //epoll bug
-                        try {
-                            Selector newSelector = Selector.open();
-                            Iterator<SelectionKey> keys = selector.keys().iterator();
-                            while(keys.hasNext()) {
-                                if (!context.isRunning()) {
-                                    //已经停止了
-                                    return;
-                                }
-                                SelectionKey key = keys.next();
-                                if(!key.isValid()) {
-                                    continue;
-                                }
-                                Object attachment = key.attachment();
-                                int interestOps = key.interestOps();
-                                key.cancel();
-                                try {
-                                    key.channel().register(newSelector, interestOps, attachment);
-                                } catch (ClosedChannelException e) {
-                                    //log.trace("key 已经关闭:", e);
-                                }
-                            }
-                            try {
-                                selector.close();
-                            } catch (Throwable e) {
-                                log.error("epoll bug 关闭旧selector出错:", e);
-                            }
-
-                            selector = newSelector;
-                        } catch (Exception e) {
-                            log.error("触发了epoll bug, 重开Selector出错:", e);
-                            return;
-                        }
-                    }
-                    //reset
+                // selector 没有任何注册的 key 时会立即返回 0, 这属于正常情况, 不是 epoll 空轮询
+                if(selector.keys().isEmpty()) {
                     selectorZeroEvent = 0;
                     selectorZeroEventBeginDate = 0;
+                } else {
+                    selectorZeroEvent ++;
+                    if(selectorZeroEventBeginDate == 0) {
+                        selectorZeroEventBeginDate = System.currentTimeMillis();
+                    }
+
+                    if(selectorZeroEvent > context.getSelectorZeroEvent()) {
+                        if((System.currentTimeMillis() - selectorZeroEventBeginDate) < context.getSelectTimeout()) {
+                            //epoll bug
+                            try {
+                                Selector newSelector = Selector.open();
+                                Iterator<SelectionKey> keys = selector.keys().iterator();
+                                while(keys.hasNext()) {
+                                    if (!context.isRunning()) {
+                                        //已经停止了
+                                        return;
+                                    }
+                                    SelectionKey key = keys.next();
+                                    if(!key.isValid()) {
+                                        continue;
+                                    }
+                                    Object attachment = key.attachment();
+                                    int interestOps = key.interestOps();
+                                    key.cancel();
+                                    try {
+                                        SelectionKey newKey = key.channel().register(newSelector, interestOps, attachment);
+                                        if(attachment instanceof NioTcpSession) {
+                                            //同步 session 中的 key, 否则写事件会一直操作已经取消的旧 key
+                                            ((NioTcpSession) attachment).key = newKey;
+                                        }
+                                    } catch (ClosedChannelException e) {
+                                        //log.trace("key 已经关闭:", e);
+                                    }
+                                }
+                                try {
+                                    selector.close();
+                                } catch (Throwable e) {
+                                    log.error("epoll bug 关闭旧selector出错:", e);
+                                }
+
+                                selector = newSelector;
+                            } catch (Exception e) {
+                                log.error("触发了epoll bug, 重开Selector出错:", e);
+                                return;
+                            }
+                        }
+                        //reset
+                        selectorZeroEvent = 0;
+                        selectorZeroEventBeginDate = 0;
+                    }
                 }
 
                 //空闲的时候处理? 先这样
@@ -150,10 +160,10 @@ public class NioTcpIoProcess extends IoProcess {
             try {
                 if(key.isConnectable()) {
                     if(session.channel.finishConnect()) {
+                        session.key = session.channel.register(selector, SelectionKey.OP_READ, /*atth*/session);
                         synchronized (session) {
                             session.notifyAll();
                         }
-                        session.key = session.channel.register(selector, SelectionKey.OP_READ, /*atth*/session);
                         session.pushEventRunnable(new IoEventRunnable(null, IoEventRunnable.IoEventType.SESSION_CONNECTION, session, context));
                     } else {
                         session.closeNow();
@@ -192,7 +202,7 @@ public class NioTcpIoProcess extends IoProcess {
                     handler.onBeforeConnection(session);
                 } catch (Exception e) {
                     log.debug("连接前处理出错:", e);
-                    session.channel.close();
+                    session.closeNow();
                     session = null;
                     continue;
                 }
@@ -261,78 +271,168 @@ public class NioTcpIoProcess extends IoProcess {
     }
 
     protected void handleWriteData(SelectionKey key, NioTcpSession session) throws Exception {
+        // 1. 继续写上次没有写完的数据, 写不动时注册 OP_WRITE 后返回, 不再阻塞 IO 线程
+        if(!flushPendingWrites(session)) {
+            setWriteInterest(key);
+            return;
+        }
+
+        // 2. 编码并发送队列中的新消息
         Object msg;
-        EncodeOutByteBuffer out;
         while((msg = session.pollMessage()) != null) {
+            if(session.isClosed() || session.isWriteClosed()) {
+                Session.closeMessage(msg);
+                session.releasePendingWrites();
+                clearWriteInterest(key);
+                return;
+            }
+
+            NioTcpSession.PendingWrite task = new NioTcpSession.PendingWrite(msg);
             try {
-                boolean sent = true;
-                do {
-                    out = new EncodeOutByteBuffer(context, true);
-                    try {
-                        try {
-                            sent = session.getCodec().encode(session, msg, out);
-                            if(session.isClosed()) {
-                                return;
-                            }
-                        } catch (Exception e) {
-                            context.executeEvent(new IoEventRunnable(e, IoEventRunnable.IoEventType.SESSION_EXCEPTION, session, context));
-                            return;
-                        }
+                encodeMessage(session, task);
+            } catch (Exception e) {
+                task.release();
+                session.clearPendingWrites();
+                context.executeEvent(new IoEventRunnable(e, IoEventRunnable.IoEventType.SESSION_EXCEPTION, session, context));
+                clearWriteInterest(key);
+                return;
+            }
 
-                        EncodeOutByteBuffer.OutWrapper[] buffers = out.getAllDataBuffer();
-                        if(buffers.length <= 0) {
-                            key.interestOps(key.interestOps() & (~SelectionKey.OP_WRITE));
-                            return;
-                        }
-
-                        for(EncodeOutByteBuffer.OutWrapper buff : buffers) {
-                            if(buff.isBuffer) {
-                                buff.buffer.flip();
-                                long send;
-                                while(buff.buffer.hasRemaining()) {//保证写完
-                                    send = session.channel.write(buff.buffer);
-                                    if(send == 0 && buff.buffer.hasRemaining()) {
-                                        //防止cpu 100%
-                                        Utils.SLEEP(1);
-                                    }
-                                }
-                            } else {
-                                long loss = buff.size;
-                                long start = buff.pos;
-                                long send;
-                                while(loss > 0) {//保证写完
-                                    send = buff.fileChannel.transferTo(start, loss > Integer.MAX_VALUE ? Integer.MAX_VALUE : loss, session.channel);
-                                    start += send;
-                                    loss -= send;
-                                    if(send == 0 && loss > 0) {
-                                        //防止cpu 100%
-                                        Utils.SLEEP(1);
-                                    }
-                                }
-                            }
-                        }
-                    } finally {
-                        out.release();
-                    }
-                    session.setLastActive(System.currentTimeMillis());
-                    context.executeEvent(new IoEventRunnable(msg, IoEventRunnable.IoEventType.SESSION_SENT, session, context));
-                } while(sent == false);
-            } finally {
-                if(msg instanceof AutoCloseable) {
-                    ((AutoCloseable) msg).close();
+            synchronized (session.writeLock) {
+                if(session.isClosed() || session.isWriteClosed()) {
+                    task.release();
+                    clearWriteInterest(key);
+                    return;
                 }
+                session.pendingWrites.addLast(task);
+            }
+
+            if(!flushPendingWrites(session)) {
+                setWriteInterest(key);
+                return;
             }
         }
 
-        if(session.isCloseOnFlush) {
+        if(!session.isClosed() && session.isCloseOnFlush) {
             session.channel.shutdownInput();
             session.channel.shutdownOutput();
-            addPendingTask(() -> {
-                session.closeNow();
-            });
+            addPendingTask(session::closeNow);
+            return;
         }
 
-        key.interestOps(key.interestOps() & (~SelectionKey.OP_WRITE));
+        clearWriteInterest(key);
+    }
+
+    /**
+     * 调用编码器编码一条消息(或同一条消息的下一段数据)
+     * @return 编码器返回的值
+     */
+    protected boolean encodeMessage(NioTcpSession session, NioTcpSession.PendingWrite task) throws Exception {
+        EncodeOutByteBuffer out = new EncodeOutByteBuffer(context, true);
+        boolean encodeDone;
+        try {
+            encodeDone = session.getCodec().encode(session, task.msg, out);
+        } catch (Exception e) {
+            out.release();
+            throw e;
+        }
+        task.setOut(out, encodeDone);
+        return encodeDone;
+    }
+
+    /** 单次写事件最多写出的字节数, 防止大响应/大文件长时间占用 IO 线程 */
+    protected static final int WRITE_BATCH_SIZE = 256 * 1024;
+
+    /**
+     * 把 session 中待写出的数据尽量写入 channel
+     * @return true 表示数据已经写完, false 表示 channel 暂时不可写或已达到单次写入上限, 需要 OP_WRITE
+     */
+    protected boolean flushPendingWrites(NioTcpSession session) throws Exception {
+        synchronized (session.writeLock) {
+            if(session.writeClosed) {
+                return true;
+            }
+            int written = 0;
+            NioTcpSession.PendingWrite task;
+            while((task = session.pendingWrites.peekFirst()) != null) {
+                while(task.index < task.buffers.length) {
+                    EncodeOutByteBuffer.OutWrapper buff = task.buffers[task.index];
+                    if(buff.isBuffer) {
+                        ByteBuffer buffer = buff.buffer;
+                        while(buffer.hasRemaining()) {
+                            int send = session.channel.write(buffer);
+                            if(send <= 0) {
+                                return false;
+                            }
+                            written += send;
+                            if(written >= WRITE_BATCH_SIZE) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        while(buff.size > 0) {
+                            long step = Math.min(Integer.MAX_VALUE, buff.size);
+                            long send = buff.fileChannel.transferTo(buff.pos, step, session.channel);
+                            if(send <= 0) {
+                                // 等待 socket 可写, 不能自旋
+                                return false;
+                            }
+                            buff.pos += send;
+                            buff.size -= send;
+                            written += send;
+                            if(written >= WRITE_BATCH_SIZE) {
+                                return false;
+                            }
+                        }
+                    }
+                    task.index++;
+                }
+
+                task.releaseOut();
+                if(!task.encodeDone) {
+                    // 编码器表示数据还没发完, 继续编码下一段
+                    boolean encodeDone;
+                    try {
+                        encodeDone = encodeMessage(session, task);
+                    } catch (Exception e) {
+                        session.pendingWrites.pollFirst();
+                        task.release();
+                        session.clearPendingWrites();
+                        context.executeEvent(new IoEventRunnable(e, IoEventRunnable.IoEventType.SESSION_EXCEPTION, session, context));
+                        return true;
+                    }
+                    if(task.hasBuffers()) {
+                        continue;
+                    }
+                    if(!encodeDone) {
+                        log.warn("编码器没有产出任何数据但返回 false, 丢弃该消息, session: {}", session.getId());
+                    }
+                }
+
+                // 当前消息已全部写出
+                session.pendingWrites.pollFirst();
+                session.setLastActive(System.currentTimeMillis());
+                context.executeEvent(new IoEventRunnable(task.msg, IoEventRunnable.IoEventType.SESSION_SENT, session, context));
+                task.closeMsg();
+            }
+            return true;
+        }
+    }
+
+    protected void setWriteInterest(SelectionKey key) {
+        if(key != null && key.isValid()) {
+            try {
+                key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
+            } catch (CancelledKeyException ignore) {}
+        }
+    }
+
+    protected void clearWriteInterest(SelectionKey key) {
+        if(key != null && key.isValid()) {
+            try {
+                key.interestOps(key.interestOps() & (~SelectionKey.OP_WRITE));
+            } catch (CancelledKeyException ignore) {}
+        }
     }
 
 

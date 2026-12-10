@@ -27,7 +27,12 @@ public class LengthProtocolCodec implements ProtocolCodec {
                 session.closeNow();
                 return false;
             }
-            if (packLen > 0 && packLen <= total) {
+            // 包最小长度为4(0x02 + 2字节长度 + 0x03), 小于4属于畸形包, 直接关闭
+            if (packLen < 4) {
+                session.closeNow();
+                return false;
+            }
+            if (packLen <= total) {
                 byte[] packData = new byte[packLen - 4];
                 in.get(packData);
                 if (in.get() == 0x03) {

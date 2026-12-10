@@ -1,7 +1,7 @@
 package or.lotus.core.nio;
 
 import or.lotus.core.common.DateUtils;
-import or.lotus.core.nio.http.HttpServer;
+import or.lotus.core.common.Utils;
 
 import java.net.InetSocketAddress;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,7 +54,21 @@ public abstract class Session {
 
     /** 如果消息有需要释放的资源, 请实现 AutoCloseable 接口, 当消息编码完成并写出到socket后会调用 AutoCloseable.close() */
     public boolean write(Object data) {
-        return waitSendMessageList.add(data);
+        // 与 closeNow 的清理使用同一把锁, 避免消息在关闭清理之后入队导致永远不会被发送/释放
+        synchronized (waitSendMessageList) {
+            if(closed) {
+                closeMessage(data);
+                return false;
+            }
+            return waitSendMessageList.offer(data);
+        }
+    }
+
+    /** 关闭消息持有的资源 */
+    public static void closeMessage(Object data) {
+        if(data instanceof AutoCloseable) {
+            Utils.closeable((AutoCloseable) data);
+        }
     }
 
     public int getWaitSendMessageCount() {
@@ -85,19 +99,15 @@ public abstract class Session {
                 while(readCache.release() == false);
             }
         });
-        if(context.isRunning) {
-            pushEventRunnable(new IoEventRunnable(null, IoEventRunnable.IoEventType.SESSION_CLOSE, this, context));
-        }
-        waitSendMessageList.stream().forEach(obj -> {
-            if(obj instanceof AutoCloseable) {
-                try {
-                    ((AutoCloseable) obj).close();
-                } catch (Exception e) {
-                    HttpServer.log.error("msg close error:", e);
-                }
+        // 无论服务是否已经停止都派发关闭事件, 否则停机时 handler.onClose 不会执行, 资源(临时文件/channel等)无法释放
+        pushEventRunnable(new IoEventRunnable(null, IoEventRunnable.IoEventType.SESSION_CLOSE, this, context));
+
+        synchronized (waitSendMessageList) {
+            for (Object obj : waitSendMessageList) {
+                closeMessage(obj);
             }
-        });
-        waitSendMessageList.clear();
+            waitSendMessageList.clear();
+        }
     }
 
     public void pushEventRunnable(Runnable run) {

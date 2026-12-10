@@ -290,6 +290,44 @@ public abstract class NioContext {
         }
     }
 
+    /**
+     * 关闭所有 session。
+     * SparseArray 在删除元素后会在下次索引访问时压缩数组, 不能按 "size + keyAt" 的方式遍历,
+     * 否则会跳过部分 session 导致 channel 泄漏, 这里始终处理索引 0。
+     */
+    protected void closeAllSessions() {
+        synchronized (sessions) {
+            while (sessions.size() > 0) {
+                Session session = sessions.valueAt(0);
+                if (session == null) {
+                    sessions.removeAt(0);
+                    continue;
+                }
+                try {
+                    session.closeNow();
+                } catch (Throwable e) {
+                    log.debug("关闭 session 出错: " + session.getId(), e);
+                }
+                // closeNow 正常情况下已经移除, 这里兜底防止异常情况下死循环
+                sessions.remove(session.getId());
+            }
+        }
+    }
+
+    /**
+     * 关闭事件线程池。必须在 session 和 io 线程关闭之后调用,
+     * 否则排队中的 onClose 事件会丢失。
+     */
+    protected void shutdownExecutor() {
+        Executor executor = this.executor;
+        if(executor != null) {
+            this.executor = null;
+            if(executor instanceof ExecutorService) {
+                ((ExecutorService) executor).shutdown();
+            }
+        }
+    }
+
 
     public int getMaxMessageSendListCapacity() {
         return maxMessageSendListCapacity;

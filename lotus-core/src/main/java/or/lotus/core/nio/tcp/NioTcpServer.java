@@ -3,7 +3,6 @@ package or.lotus.core.nio.tcp;
 
 import or.lotus.core.common.Utils;
 import or.lotus.core.nio.NioContext;
-import or.lotus.core.nio.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -31,8 +30,6 @@ public class NioTcpServer extends NioContext {
     protected boolean tcpNoDelay = false;
     protected boolean enableSSL = false;
     protected SSLContext sslContext = null;
-
-    protected int selectorZeroEvent = 512;
 
     public NioTcpServer() {
         this(1024 * 3, 4 * 1024, false);
@@ -75,7 +72,7 @@ public class NioTcpServer extends NioContext {
      * 检测epoll空循环次数, 默认为512
      * */
     public void setSelectorZeroEventCount(int selectorZeroEvent) {
-        this.selectorZeroEvent = selectorZeroEvent;
+        super.setSelectorZeroEvent(selectorZeroEvent);
     }
 
     @Override
@@ -107,32 +104,44 @@ public class NioTcpServer extends NioContext {
     @Override
     public synchronized void stop()  {
 
-        if (!isRunning) {
-            return;
-        }
-        super.stop();
-        acceptor.close();
-        synchronized (sessions) {
-            int size = sessions.size();
-            for(int i = 0; i < size; i++) {
-                int key = sessions.keyAt(i);
-                Session session = sessions.get(key);
-                if(session != null) {
-                    session.closeNow();
-                }
-            }
-            sessions.clear();
+        boolean wasRunning = isRunning;
+        if(wasRunning) {
+            // 先置为停止, 让 acceptor / io 线程退出循环
+            super.stop();
         }
 
-        for (int i = 0; i < ioThreadTotal; i++) {
-            ioProcesses[i].close();
+        // 1. 先停止接收新连接
+        if(acceptor != null) {
+            acceptor.close();
+            acceptor = null;
         }
+
+        // 2. 关闭所有 session, 保证 onClose 事件被派发, 释放 body/临时文件等资源
+        closeAllSessions();
+
+        // 3. 关闭 io 线程
+        if(ioProcesses != null) {
+            for (NioTcpIoProcess ioProcess : ioProcesses) {
+                if(ioProcess != null) {
+                    ioProcess.close();
+                }
+            }
+            ioProcesses = null;
+        }
+
+        // 4. 关闭监听端口; 即使只 bind 没有 start 也要释放
         if(serverSocketChannel != null) {
             try {
                 serverSocketChannel.close();
             } catch (IOException e) {
                 log.debug("关闭serverSocketChannel出错:", e);
             }
+            serverSocketChannel = null;
+        }
+
+        // 5. 最后关闭事件线程池, 保证前面派发的关闭事件可以执行
+        if(wasRunning) {
+            shutdownExecutor();
         }
     }
 

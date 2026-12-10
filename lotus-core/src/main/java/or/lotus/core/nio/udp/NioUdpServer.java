@@ -84,19 +84,37 @@ public class NioUdpServer extends NioContext {
     @Override
     public synchronized void stop() {
 
-        if (!isRunning) {
-            return;
+        boolean wasRunning = isRunning;
+        if(wasRunning) {
+            super.stop();
         }
-        super.stop();
-        for(NioUdpIoProcess ip : ioProcess) {
-            Utils.closeable(ip);
+        // 先关闭 session, 派发 onClose 并释放客户端 channel
+        if(!udpSessions.isEmpty()) {
+            for(NioUdpSession session : new ArrayList<>(udpSessions.values())) {
+                try {
+                    session.closeNow();
+                } catch (Throwable e) {
+                    log.debug("关闭udp session出错:", e);
+                }
+            }
+            udpSessions.clear();
         }
-        for(DatagramChannel dc : serverChannel) {
-            Utils.closeable(dc);
+        closeAllSessions();
+
+        if(ioProcess != null) {
+            for(NioUdpIoProcess ip : ioProcess) {
+                Utils.closeable(ip);
+            }
+            ioProcess = null;
         }
-        synchronized (sessions) {
-            sessions.clear();
+        if(serverChannel != null) {
+            for(DatagramChannel dc : serverChannel) {
+                Utils.closeable(dc);
+            }
+            serverChannel = null;
         }
-        udpSessions.clear();
+        if(wasRunning) {
+            shutdownExecutor();
+        }
     }
 }
