@@ -8,6 +8,8 @@ import or.lotus.core.http.restful.RestfulFilter;
 import or.lotus.core.http.restful.RestfulRequest;
 import or.lotus.core.http.restful.RestfulResponse;
 import or.lotus.core.http.restful.ann.*;
+import or.lotus.core.http.sse.SseEmitter;
+import or.lotus.core.http.sse.SseEvent;
 import or.lotus.core.nio.LotusByteBuffer;
 import or.lotus.core.nio.Session;
 import or.lotus.core.nio.http.*;
@@ -128,6 +130,27 @@ public class HttpTest {
                 Utils.SLEEP(3000);
             }
             sync.syncEnd();
+        }).start();
+    }
+
+    /** SSE 示例: curl -N http://localhost:9999/a/sse */
+    @Get("/sse")
+    public void sse(HttpResponse response) {
+        SseEmitter sse = response.openSse();
+        sse.setRetry(3000);
+        sse.onClose(() -> log.info("sse closed"));
+        sse.onError(e -> log.warn("sse error:", e));
+
+        new Thread(() -> {
+            for(int i = 0; i < 100 && !sse.isClosed(); i++) {
+                sse.send(SseEvent.builder()
+                        .id(String.valueOf(i))
+                        .event("message")
+                        .data("sse-" + i)
+                        .build());
+                Utils.SLEEP(1000);
+            }
+            sse.complete();
         }).start();
     }
 

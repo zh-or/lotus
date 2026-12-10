@@ -10,29 +10,37 @@ public class HttpSyncResponse implements AutoCloseable {
     protected LotusByteBuffer buffer;
     protected boolean isEnd = false;
     protected long lastSendData = 0;
-    protected boolean isClosed = false;
+    protected volatile boolean isClosed = false;
 
     public HttpSyncResponse(HttpServer context, Session session) {
         this.context = context;
         this.session = session;
     }
 
-    public HttpSyncResponse write(String data) {
+    public synchronized HttpSyncResponse write(String data) {
         checkBuffer();
         buffer.append(data.getBytes(context.getCharset()));
         return this;
     }
 
-    public HttpSyncResponse write(byte[] data) {
+    public synchronized HttpSyncResponse write(byte[] data) {
         checkBuffer();
         buffer.append(data);
         return this;
     }
 
-    /** 发送当前缓冲区的数据, 如果当前未写入数据则效果同 syncEnd() */
-    public synchronized void flush() {
+    /**
+     * 发送当前缓冲区的数据, 如果当前未写入数据则效果同 syncEnd()
+     *
+     * @return 是否成功入队, false 表示连接已关闭或发送队列已满
+     */
+    public synchronized boolean flush() {
+        if(isClosed) {
+            return false;
+        }
         HttpSyncResponse obj = new HttpSyncResponse(context, session);
-        if(buffer != null && buffer.getCountPosition() > 0) {
+        boolean hasData = buffer != null && buffer.getCountPosition() > 0;
+        if(hasData) {
             obj.buffer = buffer;
             buffer = null;
         } else {
@@ -43,18 +51,28 @@ public class HttpSyncResponse implements AutoCloseable {
             if(obj.buffer != null) {
                 obj.buffer.release();
             }
+            return false;
         }
+        return true;
     }
 
     /** 发送结束 */
-    public void syncEnd() {
-        if(buffer != null && buffer.getCountPosition() > 0) {
-            flush();
+    public synchronized void syncEnd() {
+        if(isClosed) {
+            return;
         }
-        //write("0\r\n\r\n");
+        if(buffer != null && buffer.getCountPosition() > 0) {
+            if(!flush()) {
+                close();
+                return;
+            }
+        }
         flush();
     }
 
+    public synchronized boolean isClosed() {
+        return isClosed;
+    }
 
     private void checkBuffer() {
         if(isClosed) {
@@ -66,7 +84,7 @@ public class HttpSyncResponse implements AutoCloseable {
     }
 
     @Override
-    public void close() throws Exception {
+    public synchronized void close() {
         if(buffer != null) {
             buffer.release();
             buffer = null;

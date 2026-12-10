@@ -75,6 +75,52 @@ public class ControllerA {
 
 
 
+## SSE (Server-Sent Events) 使用说明
+
+1. 在 `controller` 中调用 `response.openSse()` 开启 SSE, 调用后会立即写出 HTTP 响应头, 之后只能通过返回的 `SseEmitter` 发送事件:
+```java
+@RestfulController("/api")
+public class SseController {
+
+    @Get("/events")
+    public void events(HttpResponse response) {
+        SseEmitter sse = response.openSse();
+        sse.setRetry(3000);
+        sse.onClose(() -> {
+            // 客户端断开后清理订阅
+        });
+
+        sse.send("hello");
+        sse.send(SseEvent.builder()
+                .id("1")
+                .event("message")
+                .data("world")
+                .build());
+        // 需要时在其它线程继续 send, 结束时调用 complete()
+        // sse.complete();
+    }
+}
+```
+
+2. `SseEmitter` 提供了 `send`, `comment`, `setRetry`, `complete`, `completeWithError`, `abort`, `onClose`, `onError`, `isClosed` 方法, 可跨线程调用.
+3. nio 容器会在 SSE 连接空闲时自动发送心跳注释帧(`: ping`), 而不是关闭连接; 心跳周期即 `context.setSseIdleTime(毫秒)`(默认 20 秒). netty 容器不做服务端主动心跳.
+4. `context.setSseIdleTime(毫秒)` 同时控制 SSE 连接的空闲时间和 nio 心跳周期; 小于等于 0 时使用容器默认的 keep-alive 空闲时间. 心跳写失败或客户端断开时会正常关闭连接.
+5. 浏览器使用 `EventSource` 即可接收:
+```html
+<script>
+const es = new EventSource('/api/events');
+es.onmessage = e => console.log(e.data);
+es.addEventListener('message', e => console.log(e.id, e.data));
+</script>
+```
+6. 使用 nginx 代理时需要关闭缓冲:
+```nginx
+proxy_buffering off;
+proxy_cache off;
+proxy_read_timeout 24h;
+```
+
+
 ## 如需使用其他http容器需要继承并实现 *3* 个类
 1. 继承 `RestfulContext` 类, 用于接收请求并处理返回值
 2. 继承 `RestfulRequest` 类, 用于包装`Request`可在这里面保存相关上下文

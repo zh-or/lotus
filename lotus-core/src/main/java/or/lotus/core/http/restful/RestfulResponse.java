@@ -3,6 +3,7 @@ package or.lotus.core.http.restful;
 import or.lotus.core.common.Utils;
 import or.lotus.core.http.restful.support.ModelAndView;
 import or.lotus.core.http.restful.support.RestfulResponseStatus;
+import or.lotus.core.http.sse.SseEmitter;
 import or.lotus.core.nio.http.HttpHeaderNames;
 
 import java.io.File;
@@ -14,13 +15,20 @@ import java.util.HashMap;
 
 
 public abstract class RestfulResponse extends Writer {
+    public static final String SSE_CONTENT_TYPE = "text/event-stream; charset=UTF-8";
+
     protected HashMap<String, String> headers;
+    protected RestfulContext context;
 
     public Charset charset;
     public RestfulResponseStatus status;
 
+    /** SSE 连接句柄, 为 null 表示当前不是 SSE 响应 */
+    protected volatile SseEmitter sseEmitter;
+
 
     public RestfulResponse(RestfulContext context) {
+        this.context = context;
         this.headers = new HashMap<>();
         this.charset = context.getCharset();
         setHeader("server", RestfulContext.TAG);
@@ -29,6 +37,51 @@ public abstract class RestfulResponse extends Writer {
         setHeader("expires", time.toString());
         setHeader("date", time.toString());
         status = RestfulResponseStatus.SUCCESS_OK;
+    }
+
+    public boolean isSse() {
+        return sseEmitter != null;
+    }
+
+    public SseEmitter getSseEmitter() {
+        return sseEmitter;
+    }
+
+    /**
+     * 开启 SSE 响应, 具体由容器实现.
+     */
+    public SseEmitter openSse() {
+        throw new UnsupportedOperationException(getClass().getName() + " 不支持 SSE");
+    }
+
+    /**
+     * 初始化 SSE 默认响应头并创建 emitter, 子类负责写出响应头并启动 emitter.
+     * 同一个 response 重复调用返回同一个 emitter.
+     */
+    protected SseEmitter initSseEmitter() {
+        if (sseEmitter != null) {
+            return sseEmitter;
+        }
+        if (file != null) {
+            throw new IllegalStateException("文件响应不支持 SSE");
+        }
+        setHeader(HttpHeaderNames.CONTENT_TYPE, SSE_CONTENT_TYPE);
+        if (getHeader(HttpHeaderNames.CACHE_CONTROL) == null) {
+            setHeader(HttpHeaderNames.CACHE_CONTROL, "no-cache");
+        }
+        if (getHeader(HttpHeaderNames.PRAGMA) == null) {
+            setHeader(HttpHeaderNames.PRAGMA, "no-cache");
+        }
+        setHeader(HttpHeaderNames.CONNECTION, "keep-alive");
+        // 让 nginx 不要缓冲 SSE 数据
+        if (getHeader("X-Accel-Buffering") == null) {
+            setHeader("X-Accel-Buffering", "no");
+        }
+
+        SseEmitter emitter = new SseEmitter();
+        this.sseEmitter = emitter;
+        context.registerSse(emitter);
+        return emitter;
     }
 
     /** 支持 File, String, Object -> toString */

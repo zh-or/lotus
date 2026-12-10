@@ -112,7 +112,17 @@ public class NettyHttpServer extends RestfulContext {
                 pipeline.addLast("httpCodec", new HttpServerCodec(maxInitialLineLength, maxHeaderSize, DEFAULT_MAX_CHUNK_SIZE));// HTTP 编解码
                 if(isEnableGZIP) {
                     pipeline.addLast("decompressor", new HttpContentDecompressor());// HttpContent 解压缩
-                    pipeline.addLast("compressor", new HttpContentCompressor());// HttpContent 压缩
+                    pipeline.addLast("compressor", new HttpContentCompressor() {// HttpContent 压缩
+                        @Override
+                        protected Result beginEncode(HttpResponse headers, String acceptEncoding) throws Exception {
+                            // SSE 不能被压缩, 否则会缓冲导致客户端无法实时收到事件
+                            String contentType = headers.headers().get(HttpHeaderNames.CONTENT_TYPE);
+                            if(contentType != null && contentType.startsWith("text/event-stream")) {
+                                return null;
+                            }
+                            return super.beginEncode(headers, acceptEncoding);
+                        }
+                    });
                 }
                 pipeline.addLast("aggregator", new HttpObjectAggregator(maxContentLength)); // HTTP 消息聚合
 
@@ -153,7 +163,6 @@ public class NettyHttpServer extends RestfulContext {
         });
         serverBootstrap.childOption(ChannelOption.SO_KEEPALIVE, true);
         Channel ch = serverBootstrap.bind(bindAddress).sync().channel();
-
     }
 
 
@@ -170,6 +179,13 @@ public class NettyHttpServer extends RestfulContext {
             NettyResponse response = new NettyResponse(request);
             request.retain();
             context.dispatch(request, response);
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            // 客户端异常断开时(如 SSE 长连接被主动关闭)会触发写失败, 这里安静地关闭连接
+            RestfulContext.log.debug("netty 连接异常: {}", cause.toString());
+            ctx.close();
         }
     }
 
@@ -283,6 +299,11 @@ public class NettyHttpServer extends RestfulContext {
     protected void sendResponse(boolean isHandle, RestfulRequest _request, RestfulResponse _response) {
         NettyRequest request = (NettyRequest) _request;
         NettyResponse response = (NettyResponse) _response;
+        // SSE 响应头已经在 openSse() 中发出, 这里只释放请求
+        if(response.isSse()) {
+            request.release();
+            return;
+        }
         if(!isHandle) {
             //SimpleChannelInboundHandler 会自动释放如果不增加引用到下一个静态文件处理器就炸了
             //fireChannelRead不会增加引用计数

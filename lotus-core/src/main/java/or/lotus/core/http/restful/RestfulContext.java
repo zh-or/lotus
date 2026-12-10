@@ -5,6 +5,7 @@ import or.lotus.core.common.UrlMatcher;
 import or.lotus.core.common.Utils;
 import or.lotus.core.http.restful.ann.*;
 import or.lotus.core.http.restful.support.*;
+import or.lotus.core.http.sse.SseEmitter;
 import or.lotus.core.nio.http.HttpHeaderNames;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,11 +56,70 @@ public abstract class RestfulContext {
 
     protected Properties properties = new Properties();
 
+    /** 当前活跃的 SSE 连接 */
+    protected final Set<SseEmitter> sseEmitters = ConcurrentHashMap.newKeySet();
+
+    /**
+     * SSE 连接空闲时间(毫秒), 同时作为 nio 容器 onIdle 心跳的周期.
+     * 小于等于 0 表示使用容器默认的 keep-alive 空闲时间.
+     */
+    protected int sseIdleTime = 20 * 1000;
+
 
     public RestfulContext() {
         beansCache = new ConcurrentHashMap<>();
 
         urlMatcher = new UrlMatcher<>();
+    }
+
+    public void registerSse(SseEmitter emitter) {
+        if (emitter == null) {
+            return;
+        }
+        emitter.onClose(() -> sseEmitters.remove(emitter));
+        sseEmitters.add(emitter);
+    }
+
+    public void unregisterSse(SseEmitter emitter) {
+        if (emitter != null) {
+            sseEmitters.remove(emitter);
+        }
+    }
+
+    public int getActiveSseCount() {
+        return sseEmitters.size();
+    }
+
+    public Set<SseEmitter> getSseEmitters() {
+        return Collections.unmodifiableSet(sseEmitters);
+    }
+
+    /**
+     * SSE 连接空闲时间(毫秒), 同时作为 nio 容器 onIdle 心跳的周期.
+     * 小于等于 0 表示使用容器默认的 keep-alive 空闲时间.
+     */
+    public void setSseIdleTime(int sseIdleTime) {
+        this.sseIdleTime = sseIdleTime;
+    }
+
+    public int getSseIdleTime() {
+        return sseIdleTime;
+    }
+
+    /** 关闭所有 SSE 连接, 一般在服务停止时调用 */
+    protected void closeAllSse() {
+        if (sseEmitters.isEmpty()) {
+            return;
+        }
+        List<SseEmitter> snapshot = new ArrayList<>(sseEmitters);
+        for (SseEmitter emitter : snapshot) {
+            try {
+                emitter.complete();
+            } catch (Throwable e) {
+                emitter.abort(e);
+            }
+        }
+        sseEmitters.removeAll(snapshot);
     }
 
     /**如果加载了配置, 此时启动端口会读取配置文件的 server.port 的值*/
@@ -198,6 +258,8 @@ public abstract class RestfulContext {
 
     public synchronized void stop() {
         isRunning = false;
+        // 先关闭所有 SSE 长连接, 再停止容器
+        closeAllSse();
         onStop();
         if(executorService != null) {
             executorService.shutdown();
@@ -239,7 +301,7 @@ public abstract class RestfulContext {
     protected abstract void onStop();
 
     protected void sendResponseBefore(boolean isHandle, RestfulRequest request, RestfulResponse response) {
-        if(request.isRewriteUrl()) {
+        if(!response.isSse() && request.isRewriteUrl()) {
             request.handledRewrite();
             dispatch(request, response);
             return;
@@ -290,10 +352,20 @@ public abstract class RestfulContext {
 
                     Object ret  = dispatcher.dispatch(this, request, response);
 
+                    boolean afterHandled = false;
                     if(filter != null) {
-                        if(filter.afterRequest(request, response, ret)) {
-                            return;
-                        }
+                        afterHandled = filter.afterRequest(request, response, ret);
+                    }
+
+                    // SSE 已经由 controller 通过 response.openSse() 开启, 事件通过 SseEmitter 异步发送.
+                    // 无论如何都必须 finalize: nio 是空操作, netty 需要在这里释放 request.
+                    // 因此不能因为 afterRequest 返回 true 就提前 return, 否则会残留 FullHttpRequest 引用.
+                    if(response.isSse()) {
+                        sendResponseBefore(true, request, response);
+                        return;
+                    }
+                    if(afterHandled) {
+                        return;
                     }
 
                     if(ret == null) {
@@ -317,9 +389,19 @@ public abstract class RestfulContext {
                 sendResponseBefore(false, request, response);
 
             } catch (Throwable rawException) {
+                Throwable e = rawException instanceof InvocationTargetException ? ((InvocationTargetException) rawException).getTargetException() : rawException;
+                // SSE 已经开始输出, 不能再写普通错误响应, 只能关闭 SSE 流
+                if(response.isSse()) {
+                    SseEmitter emitter = response.getSseEmitter();
+                    if(emitter != null) {
+                        emitter.completeWithError(e);
+                    }
+                    sendResponseBefore(true, request, response);
+                    log.error("处理SSE请求出错: {}, {}", request != null ? request.toString() : "null", e);
+                    return;
+                }
                 response.clearWrite();
                 response.setStatus(RestfulResponseStatus.SERVER_ERROR_INTERNAL_SERVER_ERROR);
-                Throwable e = rawException instanceof InvocationTargetException ? ((InvocationTargetException) rawException).getTargetException() : rawException;
                 if(filter != null && filter.exception(e, request, response)) {
                     sendResponseBefore(true, request, response);
                 } else {

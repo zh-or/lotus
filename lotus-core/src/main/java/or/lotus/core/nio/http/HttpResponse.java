@@ -2,8 +2,11 @@ package or.lotus.core.nio.http;
 
 import or.lotus.core.http.restful.RestfulResponse;
 import or.lotus.core.http.restful.support.RestfulResponseStatus;
+import or.lotus.core.http.sse.SseEmitter;
+import or.lotus.core.http.sse.SseTransport;
 import or.lotus.core.nio.LotusByteBuffer;
 import or.lotus.core.nio.Session;
+import or.lotus.core.nio.tcp.NioTcpSession;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -33,7 +36,7 @@ public class HttpResponse extends RestfulResponse {
     }
 
     /** 开启异步发送, 异步发送必须调用 HttpSyncResponse.flush() 方法才会发送数据 */
-    public HttpSyncResponse openSync() {
+    public synchronized HttpSyncResponse openSync() {
         if(file != null) {
             throw new RuntimeException("发送文件不支持再异步!");
         }
@@ -58,6 +61,52 @@ public class HttpResponse extends RestfulResponse {
         return isOpenSync;
     }
 
+    /**
+     * 开启 SSE(Server-Sent Events) 响应.
+     * <p>
+     * 调用后立即写出 HTTP 响应头, 之后必须通过返回的 {@link SseEmitter} 发送事件,
+     * 不能再使用普通的 write 方法.
+     */
+    public synchronized SseEmitter openSse() {
+        if(sseEmitter != null) {
+            return sseEmitter;
+        }
+        if(isOpenSync) {
+            throw new IllegalStateException("已启用异步发送, 不能开启SSE");
+        }
+        if(writeBuffer != null && writeBuffer.getCountPosition() > 0) {
+            throw new IllegalStateException("已经写入数据, 不能开启SSE");
+        }
+
+        SseEmitter emitter = initSseEmitter();
+        // 进入 chunked 模式, 并移除 Content-Length
+        HttpSyncResponse sync = openSync();
+        removeHeader(HttpHeaderNames.CONTENT_LENGTH);
+        // 只构建一次响应头, 并保证 header 先于事件入队
+        if(headerStr == null) {
+            buildHeader(null);
+        }
+        if(!session.write(this)) {
+            // 响应头都没能入队, 连接已不可用于 SSE: 立即释放异步缓冲并关闭连接, 避免留到空闲超时才回收
+            try {
+                sync.close();
+            } catch (Throwable ignore) {
+            }
+            emitter.abort(new IOException("发送SSE响应头失败"));
+            if(!session.isClosed()) {
+                session.closeNow();
+            }
+            throw new RuntimeException("发送SSE响应头失败");
+        }
+
+        // SSE 连接使用独立的空闲时间, nio 容器会在空闲时发送心跳而不是关闭连接
+        if(context.getSseIdleTime() > 0) {
+            session.setIdleTime(context.getSseIdleTime());
+        }
+
+        emitter.start(new HttpSseTransport(sync, session));
+        return emitter;
+    }
 
     @Override
     public void flush() throws IOException {}
@@ -198,12 +247,15 @@ Range: <unit>=-<suffix-length>
             }
 
         } else {
-            headers.put(
-                    HttpHeaderNames.CONTENT_LENGTH,
-                    isFileResponse() ?
-                            String.valueOf(fileLength) :
-                            String.valueOf(writeBuffer == null ? 0 : writeBuffer.getCountPosition())
-            );
+            // 异步(chunked)模式由 Transfer-Encoding: chunked 决定长度, 不能同时输出 Content-Length
+            if(!isOpenSync) {
+                headers.put(
+                        HttpHeaderNames.CONTENT_LENGTH,
+                        isFileResponse() ?
+                                String.valueOf(fileLength) :
+                                String.valueOf(writeBuffer == null ? 0 : writeBuffer.getCountPosition())
+                );
+            }
         }
 
         StringBuilder sb = new StringBuilder(context.getMaxHeaderSize());
@@ -218,5 +270,57 @@ Range: <unit>=-<suffix-length>
         }
         sb.append("\r\n");
         headerStr = sb.toString();
+    }
+
+    /** NIO 的 SSE 传输实现 */
+    private static final class HttpSseTransport implements SseTransport {
+        private final HttpSyncResponse sync;
+        private final Session session;
+
+        private HttpSseTransport(HttpSyncResponse sync, Session session) {
+            this.sync = sync;
+            this.session = session;
+        }
+
+        @Override
+        public boolean write(byte[] frame) {
+            if(session.isClosed() || sync.isClosed()) {
+                return false;
+            }
+            try {
+                sync.write(frame);
+                return sync.flush();
+            } catch (Throwable e) {
+                return false;
+            }
+        }
+
+        @Override
+        public void complete() {
+            try {
+                sync.syncEnd();
+            } finally {
+                try {
+                    sync.close();
+                } catch (Throwable ignore) {
+                }
+            }
+            if(session instanceof NioTcpSession) {
+                ((NioTcpSession) session).closeOnFlush();
+            } else if(!session.isClosed()) {
+                session.closeNow();
+            }
+        }
+
+        @Override
+        public void abort(Throwable cause) {
+            try {
+                sync.close();
+            } catch (Throwable ignore) {
+            }
+            if(!session.isClosed()) {
+                session.closeNow();
+            }
+        }
     }
 }

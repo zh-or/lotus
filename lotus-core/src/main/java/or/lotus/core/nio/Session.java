@@ -26,6 +26,8 @@ public abstract class Session {
     protected IoProcess ioProcess = null;
     protected ReadWriteLock codecRwLock = new ReentrantReadWriteLock();
     protected volatile HashedWheelTimer.HashedWheelTimeout wheelTimeout = null;
+    /** 当前 session 的空闲时间覆盖值, <=0 表示使用 context 的默认值 */
+    protected volatile int idleTime = 0;
 
     public Session(NioContext context, IoProcess ioProcess) {
         this.context = context;
@@ -48,7 +50,7 @@ public abstract class Session {
 
         // 将session加入哈希时间轮进行空闲检测
         if(context.getWheelTimer() != null) {
-            context.getWheelTimer().addTimeout(this, context.getSessionIdleTime());
+            context.getWheelTimer().addTimeout(this, getEffectiveIdleTime());
         }
     }
 
@@ -150,8 +152,25 @@ public abstract class Session {
         lastActive = timeMillis;
         // 每次活跃时重置时间轮中的超时
         if(context.getWheelTimer() != null) {
-            context.getWheelTimer().resetTimeout(this, context.getSessionIdleTime());
+            context.getWheelTimer().resetTimeout(this, getEffectiveIdleTime());
         }
+    }
+
+    /** 当前 session 实际使用的空闲时间(毫秒) */
+    public int getEffectiveIdleTime() {
+        return idleTime > 0 ? idleTime : context.getSessionIdleTime();
+    }
+
+    /** 设置当前 session 独立的空闲时间(毫秒), <=0 表示使用 context 默认值 */
+    public void setIdleTime(int idleTime) {
+        this.idleTime = idleTime;
+        if(context.getWheelTimer() != null) {
+            context.getWheelTimer().resetTimeout(this, getEffectiveIdleTime());
+        }
+    }
+
+    public int getIdleTime() {
+        return idleTime;
     }
 
     public long getLastActive() {

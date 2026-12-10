@@ -50,10 +50,9 @@ public class HttpRequest extends RestfulRequest {
                     path = rawPath;
                 }
 
-                if(elements[2].indexOf("HTTP/1.1") != -1) {
+                if(elements[2].startsWith("HTTP/")) {
+                    // 服务器统一使用 HTTP/1.1, 不再支持 HTTP/1.0 的响应语义
                     version = HttpVersion.HTTP_1_1;
-                }else if(elements[2].indexOf("HTTP/1.0") != -1) {
-                    version = HttpVersion.HTTP_1_0;
                 }
             }
 

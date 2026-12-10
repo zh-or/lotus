@@ -8,6 +8,7 @@ import or.lotus.core.http.restful.RestfulRequest;
 import or.lotus.core.http.restful.RestfulResponse;
 import or.lotus.core.http.restful.support.RestfulResponseStatus;
 import or.lotus.core.http.restful.support.RestfulUtils;
+import or.lotus.core.http.sse.SseEmitter;
 import or.lotus.core.nio.IoHandler;
 import or.lotus.core.nio.ProtocolCodec;
 import or.lotus.core.nio.Session;
@@ -54,6 +55,8 @@ public class HttpServer extends RestfulContext {
     /** 每个连接最大请求数量 */
     protected int keepLiveRequestCount = 10;
     protected int bufferCapacity = 1024 * 16;
+    /** 空闲连接关闭时间(毫秒) */
+    protected int keepLiveTimeout = 60 * 1000;
 
     protected int maxWebSocketFrameSize = 1024 * 16;
 
@@ -105,7 +108,7 @@ public class HttpServer extends RestfulContext {
         server.setTcpNoDelay(true);
         //server.setExecutor(executorService);
         //server.setMaxMessageSendListCapacity(1024);
-        server.setSessionIdleTime(60 * 1000);//空闲时关闭该链接
+        server.setSessionIdleTime(keepLiveTimeout);//空闲时关闭该链接
         server.bind(bindAddress);
         server.start();
     }
@@ -163,6 +166,7 @@ public class HttpServer extends RestfulContext {
     }
 
     public void setKeepLiveTimeout(int keepLiveTimeout) {
+        this.keepLiveTimeout = keepLiveTimeout;
         server.setSessionIdleTime(keepLiveTimeout);
     }
 
@@ -198,6 +202,10 @@ public class HttpServer extends RestfulContext {
     protected void sendResponse(boolean isHandle, RestfulRequest request, RestfulResponse response) {
         HttpRequest httpRequest = (HttpRequest) request;
         HttpResponse httpResponse = (HttpResponse) response;
+        // SSE 响应头已经在 openSse() 中发出, 这里不做任何处理
+        if(httpResponse.isSse()) {
+            return;
+        }
         if(!isHandle) {
             if(httpRequest.isWebSocket) {
                 if(!webSocketHandlers.isEmpty()) {
@@ -386,14 +394,31 @@ public class HttpServer extends RestfulContext {
             Utils.closeable(request);
 
             HttpResponse response = (HttpResponse) session.removeAttr(HttpProtocolCodec.RESPONSE);
-            if(response != null && response.isOpenSync()) {
-                Utils.closeable(response.syncResponse);
+            if(response != null) {
+                if(response.isSse()) {
+                    SseEmitter emitter = response.getSseEmitter();
+                    if(emitter != null) {
+                        emitter.onDisconnect();
+                    }
+                }
+                if(response.isOpenSync()) {
+                    Utils.closeable(response.syncResponse);
+                }
             }
             Utils.closeable(response);
         }
 
         @Override
         public void onIdle(Session session) throws Exception {
+            // SSE 长连接在空闲时不关闭, 改为发送一个心跳注释帧;
+            // IoEventRunnable 会在 onIdle 返回后重置空闲计时, 因此下次空闲时继续发送心跳.
+            HttpResponse response = (HttpResponse) session.getAttr(HttpProtocolCodec.RESPONSE);
+            if(response != null && response.isSse()) {
+                SseEmitter emitter = response.getSseEmitter();
+                if(emitter != null && !emitter.isClosed() && emitter.comment("ping")) {
+                    return;
+                }
+            }
             freeSession(session);
             session.closeNow();
         }
@@ -406,7 +431,7 @@ public class HttpServer extends RestfulContext {
                 HttpResponse response = null;
                 try {
                     response = request.createResponse();
-                    session.setAttr(response, HttpProtocolCodec.RESPONSE);
+                    session.setAttr(HttpProtocolCodec.RESPONSE, response);
                     dispatch(request, response);
                 } catch (Throwable e) {
                     if(response != null && response.isOpenSync()) {
@@ -450,6 +475,24 @@ public class HttpServer extends RestfulContext {
                 }
                 //协议错误直接跳过过滤器
                 jumpFilter = (hse.httpCode == 431 || hse.httpCode == 416);
+            }
+            if(response == null) {
+                HttpResponse cached = (HttpResponse) session.getAttr(HttpProtocolCodec.RESPONSE);
+                // 只有 SSE 需要复用已写出的响应, 普通请求保持原有行为(不写响应直接关闭)
+                if(cached != null && cached.isSse()) {
+                    response = cached;
+                }
+            }
+
+            //SSE 已经写出响应头, 不能再写普通错误响应, 直接关闭 SSE 流
+            if(response != null && response.isSse()) {
+                SseEmitter emitter = response.getSseEmitter();
+                if(emitter != null) {
+                    emitter.completeWithError(e);
+                } else {
+                    session.closeNow();
+                }
+                return;
             }
 
             if(!jumpFilter && filter != null) {
