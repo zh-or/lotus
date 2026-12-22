@@ -9,7 +9,6 @@ import or.lotus.core.nio.Session;
 import or.lotus.core.nio.tcp.NioTcpSession;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
 
@@ -22,6 +21,8 @@ public class HttpResponse extends RestfulResponse {
     protected Session session;
     protected long[][] range = null;
     protected String boundary = null;
+    /** 协议错误标记: 只输出最小响应头(无 body)并关闭连接 */
+    protected boolean protocolError = false;
 
 
     public HttpResponse(HttpServer context, Session session) {
@@ -162,6 +163,20 @@ public class HttpResponse extends RestfulResponse {
         }
     }
 
+    public boolean isProtocolError() {
+        return protocolError;
+    }
+
+    /** 标记为协议错误, 只返回最小错误响应并关闭连接 */
+    public HttpResponse setProtocolError(RestfulResponseStatus status) {
+        this.status = status;
+        this.protocolError = true;
+        this.range = null;
+        removeHeader(HttpHeaderNames.ACCEPT_RANGES);
+        setHeader(HttpHeaderNames.CONNECTION, "close");
+        return this;
+    }
+
     protected String headerStr = null;
 
     protected byte[] getHeaderBytes() {
@@ -174,79 +189,32 @@ public class HttpResponse extends RestfulResponse {
     public void buildHeader(HttpRequest request) {
 
         getFileLength();
+        boolean rangeApplied = false;
         /*正常的文件范围请求, 并且范围正常*/
-        if( status == RestfulResponseStatus.SUCCESS_PARTIAL_CONTENT &&
+        if(!protocolError &&
+            status == RestfulResponseStatus.SUCCESS_PARTIAL_CONTENT &&
             range != null && range.length > 0 && isFileResponse()
         ) {
 
             if(range.length == 1) {
-                StringBuilder sb = new StringBuilder(1024);
-                //                     起始-结束/文件总大小
-                //Content-Range: bytes 900-999/1000
-                //根据规范 如果范围超出文件大小则应返回文件实际内容
-                /*
-Range: <unit>=<range-start>-
-Range: <unit>=<range-start>-<range-end>
-Range: <unit>=<range-start>-<range-end>, …, <range-startN>-<range-endN>
-Range: <unit>=-<suffix-length>
-*/
-                if(range[0][0] == -1) {
-                    if(range[0][1] <= 0 || range[0][1] >= fileLength) {
-                        throw new HttpServerException(416, request, this, "Range Not Satisfiable:" + Arrays.deepToString(range) + " fileLength:" + fileLength);
-                    }
-
-                    sb.append("bytes ")
-                            .append(fileLength - range[0][1])
-                            .append('-')
-                            .append(fileLength - 1)
-                            .append('/')
-                            .append(fileLength);
-
-                    headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(range[0][1]));
-                } else if(range[0][1] == -1) {
-
-                    if(range[0][0] < 0 || range[0][0] >= fileLength - 1) {
-                        throw new HttpServerException(416, request, this, "Range Not Satisfiable:" + Arrays.deepToString(range) + " fileLength:" + fileLength);
-                    }
-                    sb.append("bytes ")
-                            .append(range[0][0])
-                            .append('-')
-                            .append(fileLength - 1)
-                            .append('/')
-                            .append(fileLength);
-                    headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(fileLength - range[0][0]));
-                } else {
-                    long len = (range[0][1] - range[0][0]) + 1;
-                    if(range[0][0] > range[0][1] || len <= 0 || range[0][0] >= fileLength - 1) {
-                        throw new HttpServerException(416, request, this, "Range Not Satisfiable:" + Arrays.deepToString(range) + " fileLength:" + fileLength);
-                    }
-                    if(range[0][1] > fileLength - 1) {
-                        range[0][1] = fileLength - 1;
-                    }
-
-                    sb.append("bytes ")
-                            .append(range[0][0])
-                            .append('-')
-                            .append(range[0][1])
-                            .append('/')
-                            .append(fileLength);
-                    headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(range[0][1] - range[0][0] + 1));
-                }
-
-
-                headers.put(HttpHeaderNames.CONTENT_RANGE,  sb.toString());
-
-            }  else {
+                rangeApplied = applySingleRangeHeader();
+            } else {
                 //多个范围在编码的地方处理
                 //在这里检查参数是否正确
+                rangeApplied = true;
                 for(long[] range : range) {
-                    if(range[0] > range[1] || range[1] > fileLength - 1) {
-                        throw new HttpServerException(416, request, this, "Range Not Satisfiable:" + Arrays.toString(range) + " fileLength:" + fileLength);
+                    if(range[0] < 0 || range[0] > range[1] || range[0] >= fileLength || range[1] > fileLength - 1) {
+                        setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
+                        rangeApplied = false;
+                        break;
                     }
                 }
             }
+        }
 
-        } else {
+        if(protocolError) {
+            applyProtocolErrorHeader();
+        } else if(!rangeApplied) {
             // 异步(chunked)模式由 Transfer-Encoding: chunked 决定长度, 不能同时输出 Content-Length
             if(!isOpenSync) {
                 headers.put(
@@ -270,6 +238,83 @@ Range: <unit>=-<suffix-length>
         }
         sb.append("\r\n");
         headerStr = sb.toString();
+    }
+
+    /** 应用单区间响应头, 区间不合法时标记协议错误并返回 false */
+    private boolean applySingleRangeHeader() {
+        StringBuilder sb = new StringBuilder(1024);
+        //                     起始-结束/文件总大小
+        //Content-Range: bytes 900-999/1000
+        //根据规范 如果范围超出文件大小则应返回文件实际内容
+        /*
+Range: <unit>=<range-start>-
+Range: <unit>=<range-start>-<range-end>
+Range: <unit>=<range-start>-<range-end>, …, <range-startN>-<range-endN>
+Range: <unit>=-<suffix-length>
+*/
+        if(range[0][0] == -1) {
+            if(range[0][1] <= 0 || range[0][1] >= fileLength) {
+                setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
+                return false;
+            }
+
+            sb.append("bytes ")
+                    .append(fileLength - range[0][1])
+                    .append('-')
+                    .append(fileLength - 1)
+                    .append('/')
+                    .append(fileLength);
+
+            headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(range[0][1]));
+        } else if(range[0][1] == -1) {
+
+            if(range[0][0] < 0 || range[0][0] >= fileLength) {
+                setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
+                return false;
+            }
+            sb.append("bytes ")
+                    .append(range[0][0])
+                    .append('-')
+                    .append(fileLength - 1)
+                    .append('/')
+                    .append(fileLength);
+            headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(fileLength - range[0][0]));
+        } else {
+            long len = (range[0][1] - range[0][0]) + 1;
+            if(range[0][0] > range[0][1] || len <= 0 || range[0][0] >= fileLength) {
+                setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
+                return false;
+            }
+            if(range[0][1] > fileLength - 1) {
+                range[0][1] = fileLength - 1;
+            }
+
+            sb.append("bytes ")
+                    .append(range[0][0])
+                    .append('-')
+                    .append(range[0][1])
+                    .append('/')
+                    .append(fileLength);
+            headers.put(HttpHeaderNames.CONTENT_LENGTH, String.valueOf(range[0][1] - range[0][0] + 1));
+        }
+
+        headers.put(HttpHeaderNames.CONTENT_RANGE,  sb.toString());
+        return true;
+    }
+
+    /** 协议错误统一返回最小响应头, 不带响应体 */
+    private void applyProtocolErrorHeader() {
+        headers.remove(HttpHeaderNames.ACCEPT_RANGES);
+        headers.remove(HttpHeaderNames.CONTENT_TYPE);
+        headers.remove(HttpHeaderNames.LAST_MODIFIED);
+        headers.remove(HttpHeaderNames.CACHE_CONTROL);
+        headers.remove(HttpHeaderNames.CONTENT_RANGE);
+        headers.put(HttpHeaderNames.CONTENT_LENGTH, "0");
+        headers.put(HttpHeaderNames.CONNECTION, "close");
+        if(status == RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE
+                && isFileResponse() && fileLength > 0) {
+            headers.put(HttpHeaderNames.CONTENT_RANGE, "bytes */" + fileLength);
+        }
     }
 
     /** NIO 的 SSE 传输实现 */

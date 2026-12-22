@@ -230,7 +230,7 @@ public class HttpRequest extends RestfulRequest {
             //解析range
             int unitEnd = rangeHeader.indexOf("=");
             if(unitEnd == -1) {
-                response.status = RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE;
+                response.setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
                 return response;
             }
             rangeHeader = rangeHeader.substring(unitEnd + 1, rangeHeader.length());
@@ -247,12 +247,12 @@ public class HttpRequest extends RestfulRequest {
                     response.range[i][1] = Utils.tryLong(rStr[1], -1);
 
                     if(response.range[i][0] == -1 && response.range[i][1] == -1) {
-                        response.status = RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE;
+                        response.setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
                         return response;
                     }
                     if(len > 1 && (response.range[i][0] == -1 || response.range[i][1] == -1)) {
                         //大于1个范围时 不允许有空
-                        response.status = RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE;
+                        response.setProtocolError(RestfulResponseStatus.CLIENT_ERROR_REQUESTED_RANGE_NOT_SATISFIABLE);
                         return response;
                     }
                 }

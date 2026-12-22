@@ -206,6 +206,15 @@ public class HttpServer extends RestfulContext {
         if(httpResponse.isSse()) {
             return;
         }
+        // 协议错误只返回最小错误响应并关闭连接
+        if(httpResponse.isProtocolError()) {
+            httpResponse.buildHeader(httpRequest);
+            if(!httpRequest.session.write(httpResponse)) {
+                httpResponse.close();
+            }
+            httpRequest.session.closeOnFlush();
+            return;
+        }
         if(!isHandle) {
             if(httpRequest.isWebSocket) {
                 if(!webSocketHandlers.isEmpty()) {
@@ -246,7 +255,7 @@ public class HttpServer extends RestfulContext {
                 response.setHeader(HttpHeaderNames.CONTENT_TYPE, "text/html; charset=" + charset.displayName());
             }
         }
-        if(response.isFileResponse()) {
+        if(response.isFileResponse() && !httpResponse.isProtocolError()) {
             //增加range支持, 浏览器audio, video中的拖动功能需要此支持
             response.setHeader(HttpHeaderNames.ACCEPT_RANGES, "bytes");
         }
@@ -432,15 +441,22 @@ public class HttpServer extends RestfulContext {
                 try {
                     response = request.createResponse();
                     session.setAttr(HttpProtocolCodec.RESPONSE, response);
-                    dispatch(request, response);
+                    if(response.isProtocolError()) {
+                        //协议错误不进入 filter/controller/静态文件处理
+                        sendResponse(true, request, response);
+                    } else {
+                        dispatch(request, response);
+                    }
                 } catch (Throwable e) {
                     if(response != null && response.isOpenSync()) {
                         Utils.closeable(response.syncResponse);
                     }
                     Utils.closeable(response);
                     //发生异常后 response 需要重新创建, 也许后面可以优化一下
-                    if(e instanceof HttpServerException) {
-                        ((HttpServerException) e).response = null;
+                    if(e instanceof HttpServerException || e instanceof HttpProtocolException) {
+                        if(e instanceof HttpServerException) {
+                            ((HttpServerException) e).response = null;
+                        }
                         throw e;
                     } else {
                         throw new HttpServerException(500, request, null, e);
@@ -462,19 +478,27 @@ public class HttpServer extends RestfulContext {
             session.removeAttr(HttpProtocolCodec.STATE);
             HttpRequest request = null;
             HttpResponse response = null;
-            boolean jumpFilter = false;
-            if(e instanceof HttpServerException) {
-                HttpServerException hse = ((HttpServerException) e);
+            if(e instanceof HttpProtocolException) {
+                //协议层错误: 统一返回最小错误响应并关闭连接, 不进入 filter
+                HttpProtocolException hpe = (HttpProtocolException) e;
+                request = hpe.getRequest();
+                HttpRequest pending = (HttpRequest) session.removeAttr(HttpProtocolCodec.REQUEST);
+                if(pending != null && pending != request) {
+                    Utils.closeable(pending);
+                }
+                Utils.closeable(request);
+                response = new HttpResponse(HttpServer.this, session, RestfulResponseStatus.codeOf(hpe.getHttpCode()));
+                response.setProtocolError(response.status);
+            } else if(e instanceof HttpServerException) {
+                HttpServerException hse = (HttpServerException) e;
                 request = hse.request;
                 response = hse.response;
                 if(response == null) {
                     response = new HttpResponse(
                             HttpServer.this,
                             session,
-                            RestfulResponseStatus.codeOf(((HttpServerException) e).httpCode));
+                            RestfulResponseStatus.codeOf(hse.httpCode));
                 }
-                //协议错误直接跳过过滤器
-                jumpFilter = (hse.httpCode == 431 || hse.httpCode == 416);
             }
             if(response == null) {
                 HttpResponse cached = (HttpResponse) session.getAttr(HttpProtocolCodec.RESPONSE);
@@ -495,7 +519,7 @@ public class HttpServer extends RestfulContext {
                 return;
             }
 
-            if(!jumpFilter && filter != null) {
+            if(!(e instanceof HttpProtocolException) && filter != null) {
                 try {
                     if(filter.exception(e, request, response)) {
                         return;
@@ -506,9 +530,13 @@ public class HttpServer extends RestfulContext {
             }
             //处理请求时发生的异常
             if(!session.isClosed() && response != null) {
-                response.setStatus(RestfulResponseStatus.SERVER_ERROR_INTERNAL_SERVER_ERROR);
+                if(!response.isProtocolError() && response.status == RestfulResponseStatus.SUCCESS_OK) {
+                    response.setStatus(RestfulResponseStatus.SERVER_ERROR_INTERNAL_SERVER_ERROR);
+                }
                 response.removeHeader(HttpHeaderNames.ACCEPT_RANGES);
-                session.write(response);
+                if(!session.write(response)) {
+                    Utils.closeable(response);
+                }
                 ((NioTcpSession) session).closeOnFlush();
                 return;
             }

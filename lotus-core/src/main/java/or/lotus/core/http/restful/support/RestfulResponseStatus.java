@@ -139,6 +139,10 @@ public enum RestfulResponseStatus {
      * 417 - Expectation Failed
      */
     CLIENT_ERROR_EXPECTATION_FAILED(417, "HTTP/1.1 417 Expectation Failed"),
+    /**
+     * 431 - Request Header Fields Too Large
+     */
+    CLIENT_ERROR_REQUEST_HEADER_FIELDS_TOO_LARGE(431, "HTTP/1.1 431 Request Header Fields Too Large"),
 
     /**
      * 500 - Internal Server Error

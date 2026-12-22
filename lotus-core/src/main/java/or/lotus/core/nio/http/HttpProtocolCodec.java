@@ -34,7 +34,7 @@ public class HttpProtocolCodec implements ProtocolCodec {
             case InitialLine://http协议第一行, 并验证第一行长度
                 if(in.search(lineChars) == -1) {
                     if(dataLength >= context.getMaxInitialLineLength()) {
-                        throw new HttpServerException(431, null, null, "Request Header Fields Too Large: " + dataLength);
+                        throw new HttpProtocolException(431, null, "Request Header Fields Too Large: " + dataLength);
                     }
                     break;
                 }
@@ -44,7 +44,7 @@ public class HttpProtocolCodec implements ProtocolCodec {
                 if(headerEndPost == -1) {
                     if(dataLength >= context.getMaxHeaderSize()) {
                         session.setAttr(STATE, HttpState.InitialLine);
-                        throw new HttpServerException(431, null, null, "Request Header Fields Too Large: " + dataLength);
+                        throw new HttpProtocolException(431, null, "Request Header Fields Too Large: " + dataLength);
                     }
                     //未接收到完整的http头
                    break;
@@ -59,7 +59,7 @@ public class HttpProtocolCodec implements ProtocolCodec {
                 );
                 if(request.method == null) {
                     session.setAttr(STATE, HttpState.InitialLine);
-                    throw new HttpServerException(431, request, null, "Method error");
+                    throw new HttpProtocolException(431, request, "Method error");
                 }
                 if( request.method == RestfulHttpMethod.GET ||
                     request.method == RestfulHttpMethod.OPTIONS ||
@@ -76,7 +76,7 @@ public class HttpProtocolCodec implements ProtocolCodec {
                 }
                 if(request.contentLength > context.getMaxContentLength()) {
                     session.setAttr(STATE, HttpState.InitialLine);
-                    throw new HttpServerException(413, request, null, "Request Content Too Large:" + request.contentLength);
+                    throw new HttpProtocolException(413, request, "Request Content Too Large:" + request.contentLength);
                 }
                 session.setAttr(REQUEST, request);
 
@@ -141,7 +141,7 @@ public class HttpProtocolCodec implements ProtocolCodec {
                 response.removeHeader(HttpHeaderNames.CONTENT_LENGTH);
             }
             //处理多个range的头
-            if(response.range != null && response.range.length > 1) {
+            if(!response.isProtocolError() && response.range != null && response.range.length > 1) {
                 oldContentType = response.getContentType();
                 if(Utils.CheckNull(oldContentType)) {
                     oldContentType = "multipart/byteranges";
@@ -155,6 +155,17 @@ public class HttpProtocolCodec implements ProtocolCodec {
 
             out.append(response.getHeaderBytes());
             response.isSendHeader = true;
+        }
+        if(response.isProtocolError()) {
+            //协议错误只发送最小响应头, 不发送任何内容
+            if(response.writeBuffer != null) {
+                response.writeBuffer.release();
+                response.writeBuffer = null;
+            }
+            if(response.isOpenSync() && response.syncResponse != null) {
+                Utils.closeable(response.syncResponse);
+            }
+            return true;
         }
         if(response.writeBuffer != null) {
             if(response.isOpenSync) {
