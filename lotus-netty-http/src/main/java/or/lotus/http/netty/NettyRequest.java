@@ -105,9 +105,14 @@ public class NettyRequest extends RestfulRequest {
         return HttpPostRequestDecoder.isMultipart(msg);
     }
 
+    private NettyFormData formData;
+
     @Override
     public NettyFormData getBodyFormData() {
-        return new NettyFormData(this);
+        if(formData == null) {
+            formData = new NettyFormData(this);
+        }
+        return formData;
     }
 
     @Override
@@ -145,6 +150,9 @@ public class NettyRequest extends RestfulRequest {
 
     @Override
     public void close() {
-
+        if(formData != null) {
+            formData.close();
+            formData = null;
+        }
     }
 }

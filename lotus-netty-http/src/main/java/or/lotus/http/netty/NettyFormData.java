@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
-public class NettyFormData extends RestfulFormData {
+public class NettyFormData extends RestfulFormData implements AutoCloseable {
     //解析文件大小(如果是:minSize则会过滤掉16K以下的文件,这个则不限制文件最小长度)
     private static final HttpDataFactory factory = new DefaultHttpDataFactory(DefaultHttpDataFactory.MAXSIZE);
 
@@ -21,12 +21,14 @@ public class NettyFormData extends RestfulFormData {
 
     public NettyFormData(NettyRequest request) {
         this.request = request;
-        decoder = new HttpPostRequestDecoder(factory, request.rawRequest());
+        if(request.isMultipart()) {
+            decoder = new HttpPostRequestDecoder(factory, request.rawRequest());
+        }
     }
 
     @Override
     public NettyFormDataItem getFormDataItem(String name) {
-        if(request.isMultipart()) {
+        if(decoder != null) {
             InterfaceHttpData item = decoder.getBodyHttpData(name);
             if(item != null) {
                 return new NettyFormDataItem(item);
@@ -38,7 +40,7 @@ public class NettyFormData extends RestfulFormData {
 
     @Override
     public List<RestfulFormDataItem> getFormDataItems(String name) {
-        if(request.isMultipart()) {
+        if(decoder != null) {
             List<InterfaceHttpData> items = decoder.getBodyHttpDatas(name);
             if(items != null && items.size() > 0) {
                 List<RestfulFormDataItem> list = new ArrayList(items.size());
@@ -50,5 +52,14 @@ public class NettyFormData extends RestfulFormData {
         }
 
         return new ArrayList();
+    }
+
+    @Override
+    public void close() {
+        HttpPostRequestDecoder current = decoder;
+        decoder = null;
+        if(current != null) {
+            current.destroy();
+        }
     }
 }
