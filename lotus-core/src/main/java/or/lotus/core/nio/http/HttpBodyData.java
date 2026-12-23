@@ -70,11 +70,17 @@ Content-Type：MIME 类型（如 image/jpeg, application/pdf 等）
     /** 从网络读取数据并写入, 如果已经达到contentLength 则返回true, 否则返回false */
     public boolean appendData(LotusByteBuffer buff) throws IOException {
         if(isUseFile) {
-            buff.writeToFile(fileChannel, bodyLength, BUFFER_WRITE_TO_FILE_TIME_OUT);
+            long remaining = bodyLength - fileChannel.size();
+            if(remaining > 0) {
+                buff.writeToFile(fileChannel, remaining, BUFFER_WRITE_TO_FILE_TIME_OUT);
+            }
             return fileChannel.size() >= bodyLength;
         } else {
-            //写入数据
-            bodyBuffer = LotusByteBuffer.mergeBuffer(bodyBuffer, buff, bodyLength);
+            long current = bodyBuffer == null ? 0 : bodyBuffer.getDataLength();
+            long remaining = bodyLength - current;
+            if(remaining > 0) {
+                bodyBuffer = LotusByteBuffer.mergeBuffer(bodyBuffer, buff, remaining);
+            }
             return bodyBuffer != null && bodyBuffer.getDataLength() >= bodyLength;
         }
     }

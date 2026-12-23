@@ -150,17 +150,23 @@ public class LotusByteBuffer implements LotusByteBuf {
         long loss = length, remaining;
         for(int i = 0; i < buffers.length; i++) {
             t = buffers[i];
-            remaining = t.remaining();
-            if(loss < remaining) {
-                //需要处理的是 有时候只需要 buf 中的一部分数据合并到 base
-                //这里强制转换为int是没有问题的, 因为单个buffer大小限制为int范围内
-                byte[] bytes = new byte[(int) loss];
-                t.get(bytes, 0, (int) loss);
-                ret.append(bytes, 0, (int) loss);
+            if(loss <= 0) {
+                buf.append(t);
             } else {
-                ret.append(buffers[i]);
+                remaining = t.remaining();
+                if(loss < remaining) {
+                    //需要处理的是 有时候只需要 buf 中的一部分数据合并到 base
+                    //这里强制转换为int是没有问题的, 因为单个buffer大小限制为int范围内
+                    byte[] bytes = new byte[(int) loss];
+                    t.get(bytes, 0, (int) loss);
+                    ret.append(bytes, 0, (int) loss);
+                    buf.append(t);
+                    break;
+                } else {
+                    ret.append(buffers[i]);
+                }
+                loss -= remaining;
             }
-            loss -= remaining;
         }
         return ret;
     }
