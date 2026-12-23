@@ -15,9 +15,8 @@ public abstract class RestfulFilter {
         return false;
     }
 
-    /**调用 controller 之后, 返回 false 表示未处理, 返回 true 表示已处理*/
-    public boolean afterRequest(RestfulRequest request, RestfulResponse response, Object controllerResult) {
-        return false;
+    /**调用 controller 之后, 无返回值, 不能拦截后续的响应处理*/
+    public void afterRequest(RestfulRequest request, RestfulResponse response, Object controllerResult) {
     }
 
     /** controller 或其他异常, 返回 false 表示未处理, 返回 true 表示已处理 */

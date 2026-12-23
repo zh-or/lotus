@@ -352,19 +352,14 @@ public abstract class RestfulContext {
 
                     Object ret  = dispatcher.dispatch(this, request, response);
 
-                    boolean afterHandled = false;
                     if(filter != null) {
-                        afterHandled = filter.afterRequest(request, response, ret);
+                        filter.afterRequest(request, response, ret);
                     }
 
                     // SSE 已经由 controller 通过 response.openSse() 开启, 事件通过 SseEmitter 异步发送.
                     // 无论如何都必须 finalize: nio 是空操作, netty 需要在这里释放 request.
-                    // 因此不能因为 afterRequest 返回 true 就提前 return, 否则会残留 FullHttpRequest 引用.
                     if(response.isSse()) {
                         sendResponseBefore(true, request, response);
-                        return;
-                    }
-                    if(afterHandled) {
                         return;
                     }
 
