@@ -18,11 +18,15 @@ import or.lotus.core.http.restful.RestfulResponse;
 import or.lotus.core.http.restful.support.RestfulUtils;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.net.ssl.KeyManagerFactory;
 
 import static io.netty.handler.codec.http.HttpObjectDecoder.DEFAULT_MAX_CHUNK_SIZE;
 
@@ -42,7 +46,24 @@ public class NettyHttpServer extends RestfulContext {
     String wsPathPrefix = null;//ws前缀
 
     public void setKeyStoreAndEnableSSL(String keystore, String password) throws Exception {
-        sslContext = SslContextBuilder.forServer(new File(keystore), null, password).build();
+        setKeyStoreAndEnableSSL(keystore, password, KeyStore.getDefaultType());
+    }
+
+    /** 使用 JKS / PKCS12 等密钥库启用 SSL */
+    public void setKeyStoreAndEnableSSL(String keystore, String password, String keyStoreType) throws Exception {
+        char[] pwd = password.toCharArray();
+        KeyStore ks = KeyStore.getInstance(keyStoreType);
+        try (InputStream in = new FileInputStream(keystore)) {
+            ks.load(in, pwd);
+        }
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, pwd);
+        sslContext = SslContextBuilder.forServer(kmf).build();
+    }
+
+    /** 使用 PEM 证书链文件和私钥文件启用 SSL */
+    public void setPemAndEnableSSL(String certChainFile, String keyFile, String password) throws Exception {
+        sslContext = SslContextBuilder.forServer(new File(certChainFile), new File(keyFile), password).build();
     }
 
     /** 会在调用start方法时向filter内注入bean */
