@@ -165,10 +165,7 @@ public class NettyResponse extends RestfulResponse {
     @Override
     public void write(char[] cbuf, int off, int len) throws IOException {
         getBuffer();
-        int max = off + len;
-        for(int i = off; i < max; i ++ ) {
-            bodyBuffer.writeByte(cbuf[i]);
-        }
+        bodyBuffer.writeCharSequence(new String(cbuf, off, len), charset);
     }
 
     @Override

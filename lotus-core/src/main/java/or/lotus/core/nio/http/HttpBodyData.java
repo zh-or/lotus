@@ -7,9 +7,14 @@ import or.lotus.core.nio.LotusByteBuffer;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
@@ -229,9 +234,66 @@ Content-Type：MIME 类型（如 image/jpeg, application/pdf 等）
 
         StringBuilder sb = new StringBuilder((int) bodyLength);
         if(bodyBuffer != null) {
+            Charset charset = request.getContext().getCharset();
+            CharsetDecoder decoder = charset.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(CodingErrorAction.REPLACE);
+            CharBuffer out = CharBuffer.allocate(8192);
             ByteBuffer[] buffers = bodyBuffer.getAllDataBuffer();
-            for (ByteBuffer buff : buffers) {
-                sb.append(StandardCharsets.UTF_8.decode(buff.duplicate()));
+            try {
+                for (ByteBuffer buff : buffers) {
+                    ByteBuffer in = buff.duplicate();
+                    while (true) {
+                        CoderResult result = decoder.decode(in, out, false);
+                        out.flip();
+                        if (out.hasRemaining()) {
+                            sb.append(out);
+                        }
+                        out.clear();
+                        if (result.isUnderflow()) {
+                            break;
+                        }
+                        if (result.isOverflow()) {
+                            continue;
+                        }
+                        result.throwException();
+                    }
+                }
+
+                ByteBuffer empty = ByteBuffer.allocate(0);
+                while (true) {
+                    CoderResult result = decoder.decode(empty, out, true);
+                    out.flip();
+                    if (out.hasRemaining()) {
+                        sb.append(out);
+                    }
+                    out.clear();
+                    if (result.isUnderflow()) {
+                        break;
+                    }
+                    if (result.isOverflow()) {
+                        continue;
+                    }
+                    result.throwException();
+                }
+
+                while (true) {
+                    CoderResult result = decoder.flush(out);
+                    out.flip();
+                    if (out.hasRemaining()) {
+                        sb.append(out);
+                    }
+                    out.clear();
+                    if (result.isUnderflow()) {
+                        break;
+                    }
+                    if (result.isOverflow()) {
+                        continue;
+                    }
+                    result.throwException();
+                }
+            } catch (CharacterCodingException e) {
+                throw new RuntimeException(e);
             }
         }
         bodyString = sb.toString();
