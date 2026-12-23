@@ -235,6 +235,11 @@ public class NettyHttpServer extends RestfulContext {
                 QueryStringDecoder qsd = new QueryStringDecoder(info.requestUri());
 
                 NettyWebSocketMessageHandler handler = webSocketHandlers.get(qsd.path());
+                if(handler == null) {
+                    RestfulContext.log.warn("未注册的 WebSocket 路径: {}", qsd.path());
+                    ctx.close();
+                    return;
+                }
                 NettyWebSocketSession session = new NettyWebSocketSession(qsd, info.requestHeaders(), handler, ctx);
 
                 ctx.attr(SESSION_ATTRIBUTE_KEY).set(session);
@@ -255,11 +260,15 @@ public class NettyHttpServer extends RestfulContext {
         public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
             NettyWebSocketSession session = ctx.attr(SESSION_ATTRIBUTE_KEY).get();
             if(session != null) {
+                NettyWebSocketMessageHandler handler = session.getHandler();
+                if(handler == null) {
+                    return;
+                }
                 exec(() -> {
                     try {
-                        session.getHandler().onClose(session);
+                        handler.onClose(session);
                     } catch (Exception e) {
-                        session.getHandler().onException(ctx, e);
+                        handler.onException(ctx, e);
                     }
                 });
             }
