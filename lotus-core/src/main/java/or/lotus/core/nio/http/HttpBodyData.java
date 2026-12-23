@@ -232,71 +232,12 @@ Content-Type：MIME 类型（如 image/jpeg, application/pdf 等）
             }
         }
 
-        StringBuilder sb = new StringBuilder((int) bodyLength);
         if(bodyBuffer != null) {
             Charset charset = request.getContext().getCharset();
-            CharsetDecoder decoder = charset.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPLACE)
-                    .onUnmappableCharacter(CodingErrorAction.REPLACE);
-            CharBuffer out = CharBuffer.allocate(8192);
-            ByteBuffer[] buffers = bodyBuffer.getAllDataBuffer();
-            try {
-                for (ByteBuffer buff : buffers) {
-                    ByteBuffer in = buff.duplicate();
-                    while (true) {
-                        CoderResult result = decoder.decode(in, out, false);
-                        out.flip();
-                        if (out.hasRemaining()) {
-                            sb.append(out);
-                        }
-                        out.clear();
-                        if (result.isUnderflow()) {
-                            break;
-                        }
-                        if (result.isOverflow()) {
-                            continue;
-                        }
-                        result.throwException();
-                    }
-                }
-
-                ByteBuffer empty = ByteBuffer.allocate(0);
-                while (true) {
-                    CoderResult result = decoder.decode(empty, out, true);
-                    out.flip();
-                    if (out.hasRemaining()) {
-                        sb.append(out);
-                    }
-                    out.clear();
-                    if (result.isUnderflow()) {
-                        break;
-                    }
-                    if (result.isOverflow()) {
-                        continue;
-                    }
-                    result.throwException();
-                }
-
-                while (true) {
-                    CoderResult result = decoder.flush(out);
-                    out.flip();
-                    if (out.hasRemaining()) {
-                        sb.append(out);
-                    }
-                    out.clear();
-                    if (result.isUnderflow()) {
-                        break;
-                    }
-                    if (result.isOverflow()) {
-                        continue;
-                    }
-                    result.throwException();
-                }
-            } catch (CharacterCodingException e) {
-                throw new RuntimeException(e);
-            }
+            byte[] body = new byte[(int) bodyLength];
+            bodyBuffer.get(body);
+            bodyString = new String(body, charset);
         }
-        bodyString = sb.toString();
         return bodyString;
     }
 
