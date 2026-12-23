@@ -11,6 +11,8 @@ import io.netty.handler.codec.http.websocketx.extensions.compression.WebSocketSe
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.Future;
 import or.lotus.core.common.Utils;
 import or.lotus.core.http.restful.RestfulContext;
 import or.lotus.core.http.restful.RestfulRequest;
@@ -315,11 +317,28 @@ public class NettyHttpServer extends RestfulContext {
 
     }
 
+    private void shutdownGroup(EventLoopGroup group) {
+        if(group == null) {
+            return;
+        }
+        boolean inEventLoop = false;
+        for(EventExecutor executor : group) {
+            if(executor.inEventLoop()) {
+                inEventLoop = true;
+                break;
+            }
+        }
+        Future<?> future = group.shutdownGracefully();
+        if(!inEventLoop) {
+            future.syncUninterruptibly();
+        }
+    }
+
     @Override
     protected void onStop() {
         try {
-            bossGroup.shutdownGracefully();
-            workerGroup.shutdownGracefully();
+            shutdownGroup(bossGroup);
+            shutdownGroup(workerGroup);
         } catch (Exception e) {
             RestfulContext.log.error("停止服务器失败:", e);
         }
