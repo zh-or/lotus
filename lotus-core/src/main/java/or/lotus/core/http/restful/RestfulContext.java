@@ -25,7 +25,6 @@ import java.nio.charset.Charset;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /** 使用方式:
@@ -200,6 +199,10 @@ public abstract class RestfulContext {
             }
             //只加载有注解的类
             String url1 = annotation.value();
+
+            if (resetControllerBasePath.containsKey(controller)) {
+                url1 = resetControllerBasePath.get(controller);
+            }
 
             Method[] methods = c.getMethods();
 
@@ -482,6 +485,9 @@ public abstract class RestfulContext {
     }
 
     public void addController(Class<?> c) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
+        if(isRunning) {
+            throw new RuntimeException("启动后不支持再添加 Controller");
+        }
         RestfulController annotation = c.getAnnotation(RestfulController.class);
         if(annotation != null) {
             //controller 只创建一次
@@ -489,11 +495,26 @@ public abstract class RestfulContext {
             constructor.setAccessible(true);
             Object controller = constructor.newInstance();
             tmpControllers.add(controller);
+        } else {
+            throw new RuntimeException("Controller 需要 RestfulController 注解");
         }
+    }
+
+    /** 这里加入的 controller 也需要 RestfulController 注解, 但是路径是取 basePath*/
+    public void addController(Object controller, String basePath) {
+        if(!controller.getClass().isAnnotationPresent(RestfulController.class)) {
+            throw new RuntimeException("Controller 需要 RestfulController 注解");
+        }
+        if(isRunning) {
+            throw new RuntimeException("启动后不支持再添加 Controller");
+        }
+        tmpControllers.add(controller);
+        resetControllerBasePath.put(controller, basePath);
     }
 
     protected ArrayList<BeanSortWrap> tmpBeanList = new ArrayList<>();
     protected ArrayList<Object> tmpControllers = new ArrayList<>();
+    protected HashMap<Object, String> resetControllerBasePath = new HashMap<>();
 
     public RestfulContext addBean(Object bean) {
         return addBean(bean, 0);
